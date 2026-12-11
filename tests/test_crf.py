@@ -132,6 +132,136 @@ class TestForward:
 
         assert_close(llh_no_mask, llh_mask)
 
+    def test_masked_out_frames_form_single_sequence(self):
+        # Unobservable frames in the middle of a sequence are excluded and the
+        # remaining frames are treated as one sequence. Their tags may be an
+        # out-of-range ignore index, which must not be used for indexing.
+        crf = make_crf()
+        seq_length, batch_size = 6, 3
+        # shape: (seq_length, batch_size, num_tags)
+        emissions = make_emissions(crf, seq_length, batch_size)
+        # shape: (seq_length, batch_size)
+        tags = torch.tensor([
+            [0, 2, 3],
+            [1, 1, 0],
+            [-100, -100, 2],
+            [2, -100, -100],
+            [3, 3, 1],
+            [-100, 4, 3],
+        ], dtype=torch.long)
+        # shape: (seq_length, batch_size)
+        mask = torch.tensor([
+            [1, 1, 1],
+            [1, 1, 0],
+            [0, 0, 1],
+            [1, 0, 0],
+            [1, 1, 1],
+            [0, 0, 1],
+        ], dtype=torch.uint8)
+
+        # shape: ()
+        llh = crf(emissions, tags, mask=mask)
+
+        # shape: (batch_size, seq_length, num_tags)
+        emissions = emissions.transpose(0, 1)
+        # shape: (batch_size, seq_length)
+        tags = tags.transpose(0, 1)
+        # shape: (batch_size, seq_length)
+        mask = mask.transpose(0, 1)
+
+        # Compute log likelihood manually over the valid frames of each sample
+        manual_llh = 0.
+        for emission, tag, mask_ in zip(emissions, tags, mask):
+            valid = mask_.bool()
+            emission, tag = emission[valid], tag[valid]
+            numerator = compute_score(crf, emission, tag)
+            all_scores = [
+                compute_score(crf, emission, t)
+                for t in itertools.product(range(crf.num_tags), repeat=len(tag))
+            ]
+            denominator = math.log(sum(math.exp(s) for s in all_scores))
+            manual_llh += numerator - denominator
+
+        assert_close(llh, manual_llh)
+        llh.backward()  # ensure gradients can be computed
+
+    def test_masked_out_frames_match_independent_sequences(self):
+        # The batched log likelihood and parameter gradients must equal training
+        # each sample's valid frames as an independent contiguous sequence.
+        seq_length, batch_size = 6, 3
+        tags = torch.tensor([
+            [0, 2, 3],
+            [1, 1, 0],
+            [-100, -100, 2],
+            [2, -100, -100],
+            [3, 3, 1],
+            [-100, 4, 3],
+        ], dtype=torch.long)
+        # shape: (seq_length, batch_size)
+        mask = torch.tensor([
+            [1, 1, 1],
+            [1, 1, 0],
+            [0, 0, 1],
+            [1, 0, 0],
+            [1, 1, 1],
+            [0, 0, 1],
+        ], dtype=torch.uint8)
+
+        # Run in double precision so the comparison is limited by the algorithm,
+        # not by float32 summation order.
+        crf = make_crf().double()
+        # shape: (seq_length, batch_size, num_tags)
+        emissions = torch.randn(seq_length, batch_size, crf.num_tags,
+                                dtype=torch.float64)
+
+        # shape: ()
+        llh = crf(emissions, tags, mask=mask)
+        grads = torch.autograd.grad(
+            llh,
+            [crf.start_transitions, crf.end_transitions, crf.transitions])
+
+        # Reference: one contiguous sequence per sample, built from valid frames
+        ref_llh = torch.zeros((), dtype=torch.float64)
+        for b in range(batch_size):
+            valid = mask[:, b].bool()
+            emission = emissions[:, b, :][valid].unsqueeze(1)
+            tag = tags[:, b][valid].unsqueeze(1)
+            ref_llh = ref_llh + crf(emission, tag)
+        ref_grads = torch.autograd.grad(
+            ref_llh,
+            [crf.start_transitions, crf.end_transitions, crf.transitions],
+            retain_graph=True)
+
+        assert abs(llh.item() - ref_llh.item()) < 1e-10
+        for grad, ref_grad in zip(grads, ref_grads):
+            assert (grad - ref_grad).abs().max().item() < 1e-10
+
+    def test_masked_out_frames_receive_no_emission_gradient(self):
+        crf = make_crf()
+        seq_length, batch_size = 4, 2
+        # shape: (seq_length, batch_size, num_tags)
+        emissions = make_emissions(crf, seq_length, batch_size).requires_grad_(True)
+        # shape: (seq_length, batch_size)
+        tags = torch.tensor([
+            [0, 1],
+            [-100, 2],
+            [1, -100],
+            [2, 0],
+        ], dtype=torch.long)
+        # shape: (seq_length, batch_size)
+        mask = torch.tensor([
+            [1, 1],
+            [0, 1],
+            [1, 0],
+            [1, 1],
+        ], dtype=torch.uint8)
+
+        llh = crf(emissions, tags, mask=mask)
+        llh.backward()
+
+        invalid = mask == 0
+        assert emissions.grad[invalid].abs().sum().item() == 0
+
     def test_batched_loss(self):
         crf = make_crf()
         batch_size = 10
@@ -529,6 +659,33 @@ class TestTorchScriptForward:
         llh_mask = crf(emissions, tags, mask=torch.ones_like(tags).byte())
         llh_mask_script = crf_script(emissions, tags, mask=torch.ones_like(tags).byte())
         assert_close(llh_mask_script, llh_mask)
+
+    def test_gapped_mask_with_ignore_tags(self):
+        crf = make_crf()
+        crf_script = torch.jit.script(crf)
+        seq_length, batch_size = 5, 2
+        # shape: (seq_length, batch_size, num_tags)
+        emissions = make_emissions(crf, seq_length, batch_size)
+        # shape: (seq_length, batch_size)
+        tags = torch.tensor([
+            [0, 1],
+            [-100, 2],
+            [1, -100],
+            [2, 0],
+            [1, 1],
+        ], dtype=torch.long)
+        # shape: (seq_length, batch_size)
+        mask = torch.tensor([
+            [1, 1],
+            [0, 1],
+            [1, 0],
+            [1, 1],
+            [1, 1],
+        ], dtype=torch.uint8)
+
+        llh = crf(emissions, tags, mask=mask)
+        llh_script = crf_script(emissions, tags, mask=mask)
+        assert_close(llh_script, llh)
 
     def test_batched_forward(self):
         crf = make_crf()

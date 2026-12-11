@@ -184,27 +184,44 @@ class CRF(nn.Module):
         seq_length, batch_size = tags.shape
         mask = mask.type_as(emissions)
 
+        # Masked (invalid) timesteps are not part of the sequence and their tags may
+        # contain arbitrary values (e.g. an ignore index that is out of range). Replace
+        # those tags with a valid dummy tag before they are used as indices; every
+        # contribution they take part in is multiplied by ``mask`` below, so the dummy
+        # value neither affects the score nor receives gradient.
+        # shape: (seq_length, batch_size)
+        tags = tags * mask.long()
+
         # Start transition score and first emission
         # shape: (batch_size,)
         score = self.start_transitions[tags[0]]
         score += emissions[0, torch.arange(batch_size), tags[0]]
 
-        for i in range(1, seq_length):
-            # Transition score to next tag, only added if next timestep is valid (mask == 1)
-            # shape: (batch_size,)
-            score += self.transitions[tags[i - 1], tags[i]] * mask[i]
+        # Tag of the latest valid timestep; transitions are computed between valid
+        # timesteps only, so that masked-out frames are skipped and the remaining
+        # frames form one contiguous sequence, as in ``_compute_normalizer``.
+        # shape: (batch_size,)
+        previous_tags = tags[0]
 
-            # Emission score for next tag, only added if next timestep is valid (mask == 1)
+        for i in range(1, seq_length):
+            # Transition score to this tag, only added if this timestep is valid
+            # (mask == 1). ``previous_tags`` is never a masked position, so the
+            # transition is taken from the preceding valid tag.
+            # shape: (batch_size,)
+            score += self.transitions[previous_tags, tags[i]] * mask[i]
+
+            # Emission score for this tag, only added if this timestep is valid
+            # (mask == 1)
             # shape: (batch_size,)
             score += emissions[i, torch.arange(batch_size), tags[i]] * mask[i]
 
-        # End transition score
+            # Advance the previous tag only over valid timesteps
+            # shape: (batch_size,)
+            previous_tags = torch.where(mask[i] > 0, tags[i], previous_tags)
+
+        # End transition score, taken from the last valid tag
         # shape: (batch_size,)
-        seq_ends = mask.long().sum(dim=0) - 1
-        # shape: (batch_size,)
-        last_tags = tags[seq_ends, torch.arange(batch_size)]
-        # shape: (batch_size,)
-        score += self.end_transitions[last_tags]
+        score += self.end_transitions[previous_tags]
 
         return score
 
