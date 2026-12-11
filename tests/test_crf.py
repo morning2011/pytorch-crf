@@ -7,7 +7,7 @@ import torch
 import torch.nn as nn
 from packaging.version import Version
 
-from torchcrf import CRF
+from torchcrf import CRF, CRFState, CRFDecodeState
 
 RANDOM_SEED = 1478754
 
@@ -476,6 +476,304 @@ else:
 
     def assert_close(actual, expected):
         torch.testing.assert_allclose(actual, expected, atol=1e-12, rtol=1e-6)
+
+
+DOUBLE_TOLERANCE = 1e-9
+
+
+def make_mask(lengths, seq_length):
+    # shape: (seq_length, batch_size)
+    positions = torch.arange(seq_length).unsqueeze(1)
+    lengths = torch.tensor(lengths).unsqueeze(0)
+    return (positions < lengths).to(torch.uint8)
+
+
+def make_param_grads(crf, loss):
+    return torch.autograd.grad(
+        loss, [crf.start_transitions, crf.end_transitions, crf.transitions],
+        retain_graph=True)
+
+
+class TestForwardStream:
+    def test_single_call_matches_forward(self):
+        crf = make_crf()
+        # shape: (seq_length, batch_size, num_tags)
+        emissions = make_emissions(crf).double()
+        # shape: (seq_length, batch_size)
+        tags = make_tags(crf)
+        ids = torch.tensor([0, 1])
+
+        expected = crf(emissions, tags, reduction='none')
+        actual, state = crf.forward_stream(emissions, tags, ids, reduction='none')
+
+        assert_close(actual, expected)
+        assert isinstance(state, CRFState)
+        assert_close(state.log_likelihood, expected)
+
+    def test_reductions_match_forward(self):
+        crf = make_crf()
+        emissions = make_emissions(crf).double()
+        tags = make_tags(crf)
+        ids = torch.tensor([0, 1])
+
+        for reduction in ('none', 'sum', 'mean', 'token_mean'):
+            expected = crf(emissions, tags, reduction=reduction)
+            actual, _ = crf.forward_stream(emissions, tags, ids, reduction=reduction)
+            assert_close(actual, expected)
+
+    def test_invalid_reduction(self):
+        crf = make_crf()
+        emissions = make_emissions(crf)
+        tags = make_tags(crf)
+        with pytest.raises(ValueError) as excinfo:
+            crf.forward_stream(emissions, tags, torch.tensor([0, 1]), reduction='foo')
+        assert 'invalid reduction: foo' in str(excinfo.value)
+
+    def test_split_across_calls_matches_forward(self):
+        crf = make_crf().double()
+        seq_length, batch_size = 7, 3
+        # shape: (seq_length, batch_size, num_tags)
+        emissions = make_emissions(crf, seq_length, batch_size).double()
+        tags = make_tags(crf, seq_length, batch_size)
+        ids = torch.tensor([10, 20, 30])
+        # shape: ()
+        expected = crf(emissions, tags, reduction='none')
+        expected_grads = make_param_grads(crf, expected.sum())
+
+        state = None
+        last = {}
+        for start, end, order in [(0, 2, [2, 0, 1]), (2, 5, [2, 1, 0]), (5, 7, [1, 2, 0])]:
+            order = torch.tensor(order)
+            llh, state = crf.forward_stream(
+                emissions[start:end, order], tags[start:end, order], ids[order],
+                state=state, reduction='none')
+            last.update({int(ids[o]): llh[k] for k, o in enumerate(order)})
+
+        actual = torch.stack([last[i] for i in ids.tolist()])
+        assert (actual - expected).abs().max().item() < DOUBLE_TOLERANCE
+
+        actual_grads = make_param_grads(crf, actual.sum())
+        for actual_grad, expected_grad in zip(actual_grads, expected_grads):
+            assert (actual_grad - expected_grad).abs().max().item() < DOUBLE_TOLERANCE
+
+    def test_sequence_identity_survives_reordering_and_subsetting(self):
+        crf = make_crf().double()
+        seq_length, batch_size = 6, 4
+        emissions = make_emissions(crf, seq_length, batch_size).double()
+        tags = make_tags(crf, seq_length, batch_size)
+        ids = torch.tensor([100, 101, 102, 103])
+        expected = crf(emissions, tags, reduction='none')
+
+        # First call continues every sequence; the second call silently leaves
+        # out ids 101 and 103, which must not disturb them.
+        state = None
+        order = torch.tensor([3, 0, 2, 1])
+        llh, state = crf.forward_stream(
+            emissions[:3, order], tags[:3, order], ids[order], state=state,
+            reduction='none')
+        first = {int(ids[o]): llh[k] for k, o in enumerate(order)}
+
+        order = torch.tensor([0, 2])
+        llh, state = crf.forward_stream(
+            emissions[3:, order], tags[3:, order], ids[order], state=state,
+            final=torch.ones(2, dtype=torch.bool), reduction='none')
+        second = {int(ids[o]): llh[k] for k, o in enumerate(order)}
+
+        # Sequences 101 and 103 consume their last frames now.
+        order = torch.tensor([3, 1])
+        llh, state = crf.forward_stream(
+            emissions[3:, order], tags[3:, order], ids[order], state=state,
+            final=torch.ones(2, dtype=torch.bool), reduction='none')
+        third = {int(ids[o]): llh[k] for k, o in enumerate(order)}
+
+        # The reported log likelihood is cumulative, so the last call a sequence
+        # took part in carries its complete value.
+        final = {**first, **second, **third}
+        for position, i in enumerate(ids.tolist()):
+            assert abs(final[i].item() - expected[position].item()) < DOUBLE_TOLERANCE
+        assert state.num_sequences == 0
+
+    def test_masked_frames_are_not_consumed(self):
+        crf = make_crf().double()
+        seq_length, batch_size = 6, 3
+        emissions = make_emissions(crf, seq_length, batch_size).double()
+        tags = make_tags(crf, seq_length, batch_size)
+        ids = torch.tensor([0, 1, 2])
+        mask = make_mask([6, 4, 2], seq_length)
+        expected = crf(emissions, tags, mask=mask, reduction='none')
+
+        state = None
+        last = {}
+        for start, end in [(0, 3), (3, 6)]:
+            llh, state = crf.forward_stream(
+                emissions[start:end], tags[start:end], ids, mask=mask[start:end],
+                state=state, reduction='none')
+            last = {i: llh[i] for i in range(batch_size)}
+
+        for i in range(batch_size):
+            assert abs(last[i].item() - expected[i].item()) < DOUBLE_TOLERANCE
+
+    def test_final_sequences_leave_the_state(self):
+        crf = make_crf()
+        emissions = make_emissions(crf)
+        tags = make_tags(crf)
+        ids = torch.tensor([5, 6])
+        llh, state = crf.forward_stream(
+            emissions, tags, ids, final=torch.tensor([True, False]), reduction='none')
+
+        assert llh.shape == (2, )
+        assert state.ids.tolist() == [6]
+        assert state.length.tolist() == [tags.shape[0]]
+
+    def test_state_size_does_not_grow_with_consumed_frames(self):
+        crf = make_crf()
+        seq_length, batch_size = 20, 2
+        emissions = make_emissions(crf, seq_length, batch_size)
+        tags = make_tags(crf, seq_length, batch_size)
+        ids = torch.tensor([0, 1])
+
+        state = None
+        for _ in range(seq_length // 2):
+            segment = torch.zeros(2, batch_size, crf.num_tags)
+            segment_tags = torch.zeros(2, batch_size, dtype=torch.long)
+            _, state = crf.forward_stream(segment, segment_tags, ids, state=state)
+
+        assert state.alpha.shape == (batch_size, crf.num_tags)
+        assert state.score.shape == (batch_size, )
+        assert state.prev_tag.shape == (batch_size, )
+        assert state.length.shape == (batch_size, )
+
+    def test_discard_and_detach(self):
+        crf = make_crf()
+        emissions = make_emissions(crf, seq_length=4, batch_size=3)
+        tags = make_tags(crf, seq_length=4, batch_size=3)
+        ids = torch.tensor([0, 1, 2])
+        _, state = crf.forward_stream(emissions, tags, ids)
+
+        discarded = state.discard(torch.tensor([1]))
+        assert discarded.ids.tolist() == [0, 2]
+
+        detached = state.detach()
+        assert detached.alpha.grad_fn is None
+        assert_close(detached.alpha, state.alpha.detach())
+
+    def test_rejects_duplicate_ids(self):
+        crf = make_crf()
+        emissions = make_emissions(crf)
+        tags = make_tags(crf)
+        with pytest.raises(ValueError) as excinfo:
+            crf.forward_stream(emissions, tags, torch.tensor([1, 1]))
+        assert 'sequence ids must be unique' in str(excinfo.value)
+
+    def test_batch_first(self):
+        crf = make_crf().double()
+        seq_length, batch_size = 5, 2
+        # shape: (seq_length, batch_size, num_tags)
+        emissions = make_emissions(crf, seq_length, batch_size).double()
+        tags = make_tags(crf, seq_length, batch_size)
+        ids = torch.tensor([0, 1])
+
+        crf_bf = make_crf(batch_first=True).double()
+        crf_bf.start_transitions.requires_grad_(False).copy_(crf.start_transitions)
+        crf_bf.end_transitions.requires_grad_(False).copy_(crf.end_transitions)
+        crf_bf.transitions.requires_grad_(False).copy_(crf.transitions)
+
+        expected, state = crf.forward_stream(
+            emissions[:2], tags[:2], ids, reduction='none')
+        actual, state_bf = crf_bf.forward_stream(
+            emissions[:2].transpose(0, 1), tags[:2].transpose(0, 1), ids, reduction='none')
+        assert_close(actual, expected)
+
+        expected, _ = crf.forward_stream(
+            emissions[2:], tags[2:], ids, state=state, reduction='none')
+        actual, _ = crf_bf.forward_stream(
+            emissions[2:].transpose(0, 1), tags[2:].transpose(0, 1), ids,
+            state=state_bf, reduction='none')
+        assert_close(actual, expected)
+
+
+class TestDecodeStream:
+    def test_single_call_matches_decode(self):
+        crf = make_crf()
+        emissions = make_emissions(crf)
+        ids = torch.tensor([0, 1])
+
+        expected = crf.decode(emissions)
+        actual, state = crf.decode_stream(emissions, ids)
+
+        assert actual == expected
+        assert isinstance(state, CRFDecodeState)
+
+    def test_split_calls_match_decode_on_unique_path(self):
+        # Streaming decoding cannot revisit earlier frames, so in general a split
+        # decode is the online best path rather than the offline one. With a unique
+        # optimal path the two coincide, which pins that the carried score is the
+        # true Viterbi score.
+        num_tags = 3
+        crf = CRF(num_tags)
+        with torch.no_grad():
+            # Only 0 -> 1 -> 2 -> 0 ... is allowed; a fresh sequence starts at 0.
+            crf.transitions.fill_(-100.)
+            for from_tag in range(num_tags):
+                crf.transitions[from_tag, (from_tag + 1) % num_tags] = 0.
+            crf.start_transitions.fill_(-100.)
+            crf.start_transitions[0] = 0.
+            crf.end_transitions.fill_(0.)
+
+        seq_length, batch_size = 8, 3
+        # Every sequence must start at tag 0.
+        paths = [[t % num_tags for t in range(seq_length)] for _ in range(batch_size)]
+        emissions = torch.zeros(seq_length, batch_size, num_tags)
+        for b in range(batch_size):
+            for t in range(seq_length):
+                emissions[t, b, paths[b][t]] = 5.
+
+        ids = torch.tensor([0, 1, 2])
+        expected = crf.decode(emissions)
+        assert expected == paths
+
+        state = None
+        parts = {i: [] for i in range(batch_size)}
+        for start, end, order in [(0, 2, [2, 0, 1]), (2, 5, [0, 2, 1]), (5, 8, [1, 0, 2])]:
+            order = torch.tensor(order)
+            decoded, state = crf.decode_stream(
+                emissions[start:end, order], ids[order], state=state)
+            for k, o in enumerate(order):
+                parts[int(o)].extend(decoded[k])
+
+        assert [parts[i] for i in range(batch_size)] == expected
+
+    def test_state_size_does_not_grow_with_consumed_frames(self):
+        crf = make_crf()
+        emissions = make_emissions(crf, seq_length=10, batch_size=2)
+        ids = torch.tensor([0, 1])
+
+        state = None
+        for _ in range(5):
+            _, state = crf.decode_stream(
+                torch.zeros(2, 2, crf.num_tags), ids, state=state)
+
+        assert state.score.shape == (2, crf.num_tags)
+        assert state.length.shape == (2, )
+
+    def test_rejects_duplicate_ids(self):
+        crf = make_crf()
+        emissions = make_emissions(crf)
+        with pytest.raises(ValueError) as excinfo:
+            crf.decode_stream(emissions, torch.tensor([0, 0]))
+        assert 'sequence ids must be unique' in str(excinfo.value)
+
+    def test_final_sequences_leave_the_state(self):
+        crf = make_crf()
+        emissions = make_emissions(crf, seq_length=4, batch_size=3)
+        ids = torch.tensor([0, 1, 2])
+        _, state = crf.decode_stream(
+            emissions, ids, final=torch.tensor([True, False, True]))
+
+        assert state.ids.tolist() == [1]
+
+        discarded = state.discard(torch.tensor([1]))
+        assert discarded.num_sequences == 0
 
 
 # TODO: reduce duplicated code below, maybe with pytest.mark.parametrize

@@ -92,6 +92,32 @@ To obtain the most probable sequence of tags, use the `CRF.decode` method.
 
 This method also accepts a mask tensor, see `CRF.decode` for details.
 
+Training long sequences in segments
+-----------------------------------
+
+`CRF.forward` requires a whole sequence at once. When sequences are too long to
+keep in memory (for example a long video split into chunks), use
+`CRF.forward_stream` instead. It consumes one segment per call, carries the
+forward recursion in a `CRFState`, and lets a sequence be continued in a later
+batch. Sequences are identified by ``ids`` so their position in the batch and
+the other active sequences do not matter.
+
+.. code-block:: python
+
+   >>> ids = torch.tensor([0, 1])
+   >>> state = None
+   >>> for segment_emissions, segment_tags in segments:
+   ...     llh, state = model.forward_stream(
+   ...         segment_emissions, segment_tags, ids, state=state,
+   ...         final=is_last_segment)
+   >>> # llh now equals model(full_emissions, full_tags, reduction='none')
+
+The log likelihood reported for a sequence is cumulative: once its last frame
+has been consumed it equals the value `CRF.forward` returns for the same
+sequence. Pass ``final`` to drop finished sequences from the state.
+`CRFDecodeState` and `CRF.decode_stream` provide the same continuation for
+Viterbi decoding, keeping only one score vector per active sequence.
+
 TorchScript
 -----------
 
@@ -107,6 +133,12 @@ API documentation
 =================
 
 .. autoclass:: torchcrf.CRF
+   :members:
+
+.. autoclass:: torchcrf.CRFState
+   :members:
+
+.. autoclass:: torchcrf.CRFDecodeState
    :members:
 
 Indices and tables
