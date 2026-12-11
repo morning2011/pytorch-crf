@@ -314,8 +314,14 @@ class CRF(nn.Module):
 
         # Now, compute the best path for each sample
 
+        # Locate the last valid timestep of each sample. This cannot be written
+        # as ``mask.sum() - 1`` because some middle timesteps may be masked out,
+        # in which case the number of valid timesteps differs from the index of
+        # the last valid one.
+        # shape: (seq_length, 1)
+        timesteps = torch.arange(seq_length, device=mask.device).unsqueeze(1)
         # shape: (batch_size,)
-        seq_ends = mask.long().sum(dim=0) - 1
+        seq_ends = (mask.long() * timesteps).max(dim=0).values
         best_tags_list: List[List[int]] = []
 
         for idx in range(batch_size):
@@ -326,12 +332,17 @@ class CRF(nn.Module):
             best_tags.append(best_last_tag.item())
 
             # We trace back where the best last tag comes from, append that to our best tag
-            # sequence, and trace it back again, and so on
+            # sequence, and trace it back again, and so on. Only the backpointers of
+            # timesteps that are valid (mask == 1) for this sample are consulted, so that
+            # masked timesteps do not occupy any position in the output path and the
+            # result is identical to decoding the valid timesteps on their own.
             # NOTE: reversed() cannot be used here because it is not supported by TorchScript,
             # see https://github.com/pytorch/pytorch/issues/31772.
-            for hist in history[:seq_ends[idx]][::-1]:
-                best_last_tag = hist[idx][best_tags[-1]]
-                best_tags.append(best_last_tag.item())
+            for timestep in range(int(seq_ends[idx].item()), 0, -1):
+                if int(mask[timestep, idx].item()) == 1:
+                    # history[i] stores the backpointers of timestep i + 1
+                    best_last_tag = history[timestep - 1][idx][best_tags[-1]]
+                    best_tags.append(best_last_tag.item())
 
             # Reverse the order because we start from the last timestep
             best_tags.reverse()

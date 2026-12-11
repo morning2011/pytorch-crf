@@ -404,6 +404,109 @@ class TestDecode:
 
         assert non_batched == batched
 
+    def test_works_with_mask_with_middle_gaps(self):
+        # Masked timesteps in the middle of a sequence must be treated as if
+        # they were removed: the decoded path only contains valid timesteps and
+        # is identical to decoding the valid timesteps on their own.
+        crf = make_crf()
+        seq_length, batch_size = 5, 3
+
+        # shape: (seq_length, batch_size, num_tags)
+        emissions = make_emissions(crf, seq_length, batch_size)
+        # shape: (seq_length, batch_size); mixes middle gaps and trailing padding
+        mask = torch.tensor([
+            [1, 1, 1],
+            [1, 0, 1],
+            [1, 1, 0],
+            [1, 1, 0],
+            [0, 0, 0],
+        ], dtype=torch.uint8)
+
+        best_tags = crf.decode(emissions, mask=mask)
+
+        # shape: (batch_size, seq_length, num_tags)
+        emissions_b = emissions.transpose(0, 1)
+        # shape: (batch_size, seq_length)
+        mask_b = mask.transpose(0, 1)
+
+        for emission, best_tag, mask_ in zip(emissions_b, best_tags, mask_b):
+            valid_idx = torch.nonzero(mask_).squeeze(1).tolist()
+            assert len(best_tag) == len(valid_idx)
+            assert all(isinstance(t, int) for t in best_tag)
+
+            sub_emission = emission[valid_idx]
+            manual_best_tag = max(
+                itertools.product(range(crf.num_tags), repeat=len(valid_idx)),
+                key=lambda t: compute_score(crf, sub_emission, t))
+            assert tuple(best_tag) == manual_best_tag
+
+            # Decoding on the compacted sequence gives the same path
+            compact_result = crf.decode(
+                sub_emission.unsqueeze(1),
+                mask=torch.ones(len(valid_idx), 1, dtype=torch.uint8))
+            assert compact_result == [list(best_tag)]
+
+    def test_batched_decode_with_middle_gaps(self):
+        crf = make_crf()
+        batch_size, seq_length = 4, 6
+
+        # shape: (seq_length, batch_size, num_tags)
+        emissions = make_emissions(crf, seq_length, batch_size)
+        # shape: (seq_length, batch_size); arbitrary gaps, first timestep on
+        mask = torch.tensor([
+            [1, 1, 1, 1],
+            [0, 1, 1, 0],
+            [1, 0, 1, 1],
+            [1, 1, 0, 0],
+            [0, 1, 1, 0],
+            [0, 0, 1, 0],
+        ], dtype=torch.uint8)
+
+        batched = crf.decode(emissions, mask=mask)
+
+        non_batched = []
+        for i in range(batch_size):
+            valid_idx = torch.nonzero(mask[:, i]).squeeze(1).tolist()
+            emissions_ = emissions[valid_idx, i, :].unsqueeze(1)
+            mask_ = torch.ones(len(valid_idx), 1, dtype=torch.uint8)
+
+            result = crf.decode(emissions_, mask=mask_)
+            assert len(result) == 1
+            non_batched.append(result[0])
+
+        assert non_batched == batched
+
+        # Reordering the batch must reorder the paths without changing them
+        perm = torch.tensor([3, 0, 2, 1])
+        permuted = crf.decode(emissions[:, perm, :], mask=mask[:, perm])
+        assert permuted == [batched[i] for i in perm.tolist()]
+
+    def test_batch_first_with_middle_gaps(self):
+        crf = make_crf()
+        seq_length, batch_size = 5, 2
+
+        # shape: (seq_length, batch_size, num_tags)
+        emissions = make_emissions(crf, seq_length, batch_size)
+        # shape: (seq_length, batch_size)
+        mask = torch.tensor([
+            [1, 1],
+            [0, 1],
+            [1, 0],
+            [1, 1],
+            [0, 0],
+        ], dtype=torch.uint8)
+        best_tags = crf.decode(emissions, mask=mask)
+
+        crf_bf = make_crf(batch_first=True)
+        crf_bf.start_transitions.requires_grad_(False).copy_(crf.start_transitions)
+        crf_bf.end_transitions.requires_grad_(False).copy_(crf.end_transitions)
+        crf_bf.transitions.requires_grad_(False).copy_(crf.transitions)
+
+        best_tags_bf = crf_bf.decode(
+            emissions.transpose(0, 1), mask=mask.transpose(0, 1))
+
+        assert best_tags == best_tags_bf
+
     def test_batch_first(self):
         crf = make_crf()
         # shape: (seq_length, batch_size, num_tags)
@@ -621,6 +724,27 @@ class TestTorchScriptDecode:
         emissions = make_emissions(crf, seq_length, batch_size)
         # mask should be (seq_length, batch_size)
         mask = torch.tensor([[1, 1, 1], [1, 1, 0]], dtype=torch.uint8).transpose(0, 1)
+        best_tags = crf.decode(emissions, mask=mask)
+        best_tags_scripted = crf_script.decode(emissions, mask=mask)
+        assert best_tags == best_tags_scripted
+
+    def test_with_mask_with_middle_gaps(self):
+        # Scripted decoding must agree with eager decoding on gapped masks
+        crf = make_crf()
+        crf_script = torch.jit.script(crf)
+
+        seq_length, batch_size = 6, 3
+        # shape: (seq_length, batch_size, num_tags)
+        emissions = make_emissions(crf, seq_length, batch_size)
+        # mask should be (seq_length, batch_size) with middle gaps
+        mask = torch.tensor([
+            [1, 1, 1],
+            [0, 1, 1],
+            [1, 0, 1],
+            [1, 1, 0],
+            [0, 1, 1],
+            [0, 0, 0],
+        ], dtype=torch.uint8)
         best_tags = crf.decode(emissions, mask=mask)
         best_tags_scripted = crf_script.decode(emissions, mask=mask)
         assert best_tags == best_tags_scripted
